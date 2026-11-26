@@ -1,8 +1,10 @@
 <mujoco model="scene_ball">
     <!-- scene.xml + the 70mm/15g kick ball (used by infer_policy.py with
-         kick policies). No keyframes: the ball freejoint changes nq, which
-         would break scene.xml's keyframe qpos sizes; infer_policy sets qpos
-         programmatically anyway. -->
+         kick policies). The keyframes are scene.xml's, each followed by the
+         ball's freejoint (pos + quat, where ball.xml puts it): the body server
+         behind microduck's duck-sim starts a duck from a named keyframe and
+         refuses a scene without one. infer_policy sets qpos programmatically
+         and does not read them. -->
     <include file="robot_groundcontact.xml" />
     <include file="ball.xml" />
 
@@ -26,4 +28,43 @@
         <light pos="0 0 3.5" dir="0 0 -1" directional="true" />
         <geom name="floor" size="0 0 0.05" pos="0 0 0" type="plane" material="groundplane" />
     </worldbody>
+    <keyframe>
+        <key name="INIT" qpos="0 0 0.12 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        0.3 0 0.035 1 0 0 0" ctrl="0 0 0 0 0 0 0 0 0 0 0 0 0 0"/>
+        <!-- <key name="STAND" qpos="0 0 0.12 1 0 0 0 0 -0.0873 -0.5236 0 0.5236 0.3491 -0.3491 0 0 0 0.0873 0.5236 0 -0.5236
+        0.3 0 0.035 1 0 0 0" ctrl="0 -0.0873 -0.5236 0 0.5236 0.3491 -0.3491 0 0 0 0.0873 0.5236 0 -0.5236"/> -->
+        <!-- STAND2: trunk shifted ~5mm forward (CoM over ankle axis). Leg pitch
+             leaned forward vs old STAND: hip_pitch 30->26.24deg, ankle 30->25.95deg,
+             knee 0->0.28deg. -->
+        <key name="STAND" qpos="
+        0 0 0.12 1 0 0 0
+
+        0 -0.08726646259971647 -0.457924 -0.004940 0.452984
+        0.3490658503988659 0.3490658503988659 0 0
+        0 0.08726646259971647 0.457924 0.004940 -0.452984
+        0.3 0 0.035 1 0 0 0"
+         ctrl="
+        0 -0.08726646259971647 -0.457924 -0.004940 0.452984
+        0.3490658503988659 0.3490658503988659 0 0
+        0 0.08726646259971647 0.457924 0.004940 -0.452984"
+        />
+        <key name="SIT" qpos="
+        0 0 0.07 1 0 0 0 
+        0 0 -0.5236 1.0472 
+        0 0.5 1.6 0 
+        0 0 0 0.5236 -1.0472 0
+        0.3 0 0.035 1 0 0 0" ctrl="
+        0 0 -0.5236 1.0472 0 
+        0.5 1.6 0 0 0 
+        0 0.5236 -1.0472 0"/>
+        <key name="FOLD" qpos="
+        0 0 0.07 1 0 0 0 
+        0 0 1.57 1.57 0 
+        1 1 0 0 0 
+        0 -1.57 -1.57 0
+        0.3 0 0.035 1 0 0 0" ctrl="
+        0 0 1.57 1.57 0 
+        1 1 0 0 
+        0 0 -1.57 -1.57 0"/>
+    </keyframe>
 </mujoco>
