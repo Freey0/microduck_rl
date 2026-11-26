@@ -32,6 +32,10 @@ HEIGHT = 360
 # usually being watched rather than raced. 15 halves the cost for something nobody can see.
 FPS = 15
 
+# The camera's clip planes, in metres — see `Camera.__init__` for why they are not left to MuJoCo.
+NEAR_M = 0.01
+FAR_M = 50.0
+
 # BT.601, the same coefficients `duck_detect`'s one-pass sampler uses on the robot.
 _Y = np.array([0.299, 0.587, 0.114])
 _U = np.array([-0.168736, -0.331264, 0.5])
@@ -93,6 +97,17 @@ class Camera:
         fixed = np.zeros(4)
         mujoco.mju_mulQuat(fixed, model.cam_quat[self.camera], turn)
         model.cam_quat[self.camera] = fixed
+
+        # **The clip planes in metres, not in scene sizes.** MuJoCo's `znear` and `zfar` are
+        # fractions of `stat.extent`, and that is the size of the whole scene: 0.35 m for a duck on
+        # a bare floor, 14 m for the apartment, 22 m for the VSLAM room. At the default 0.01 the
+        # apartment clipped everything within 14 cm of the beak, so a duck up against a wall saw
+        # straight through it — what was behind went to the console, the laser detector and the
+        # ball detector alike. 1 cm is closer than anything the head can touch; 50 m is past any
+        # room, and keeps the depth buffer's precision where the scene is. Shared with the viewer,
+        # which is the same model and has the same problem.
+        model.vis.map.znear = NEAR_M / model.stat.extent
+        model.vis.map.zfar = FAR_M / model.stat.extent
         self.renderer = mujoco.Renderer(model, height=height, width=width)
         self.width = width
         self.height = height
