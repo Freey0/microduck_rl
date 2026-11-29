@@ -265,6 +265,7 @@ class Body:
         # pose: from SIT, STAND or HOME, gains on, a roller duck is on its side inside a second. A
         # person holds a real one through that ramp; this holds the trunk's orientation and place
         # for `steady_s` of sim time after torque on, height left free so it settles onto its feet.
+        # A stopgap for roller mode, which has no stand-up policy: a real duck gets up by itself.
         self.steady_s = steady_s
         self.steady_until = 0.0
 
