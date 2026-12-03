@@ -78,6 +78,10 @@ from .microduck_roulade_env_cfg import (
     make_microduck_roulade_env_cfg,
     MicroduckRouladeRlCfg,
 )
+from .microduck_mywalk_env_cfg import (
+    make_microduck_mywalk_env_cfg,
+    MicroduckMyWalkRlCfg,
+)
 from .backlash import make_backlash_variant
 
 # Standard velocity task
@@ -94,6 +98,15 @@ register_mjlab_task(
     env_cfg=make_microduck_velocity_env_cfg(rough=True),
     play_env_cfg=make_microduck_velocity_env_cfg(play=True, rough=True),
     rl_cfg=MicroduckRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# My walk — own reward stack on the shared velocity base (robot/DR/obs).
+register_mjlab_task(
+    task_id="Mjlab-MyWalk-Flat-MicroDuck",
+    env_cfg=make_microduck_mywalk_env_cfg(),
+    play_env_cfg=make_microduck_mywalk_env_cfg(play=True),
+    rl_cfg=MicroduckMyWalkRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
