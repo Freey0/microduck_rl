@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import socket
 import socketserver
 import threading
@@ -88,6 +89,11 @@ HOME_POSE = (
 )
 
 SCENES = Path(__file__).resolve().parents[1] / "robot" / "microduck"
+
+# Bearing drag on the passive wheels: the last stage of `wheel_friction_curriculum`, which the roller
+# policies finish training at. The XML keeps 0 because drag breaks training from scratch; with 0 here
+# a roller duck never slows down once it is moving.
+WHEEL_FRICTIONLOSS = 0.0015
 # `scene.xml`, not `scene_walk.xml`: the walking scene includes the model the RL work trains
 # against, whose actuator default classes carry `contype="0" conaffinity="0"`, so the robot collides
 # with nothing and sinks through a floor the scene really does contain.
@@ -175,9 +181,13 @@ class World:
     must not wait on the solver, for the same reason a real bus read does not wait on a servo.
     """
 
-    def __init__(self, scene: Path, count: int = 1):
+    def __init__(self, scene: Path, count: int = 1, wheel_frictionloss: float = WHEEL_FRICTIONLOSS):
         self.model = build_world(scene, count)
         self.model.opt.timestep = TIMESTEP
+        for j in range(self.model.njnt):
+            name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, j) or ""
+            if re.search(r"passive_.*wheel", name):
+                self.model.dof_frictionloss[self.model.jnt_dofadr[j]] = wheel_frictionloss
         self.data = mujoco.MjData(self.model)
         self.lock = threading.Lock()
         self.bodies: list[Body] = []
@@ -629,6 +639,13 @@ def main() -> None:
         "does while robotd ramps the joints to home. A roller duck needs it: on wheels no pose "
         "holds without the policy, and the ramp has none. 0, the default, lets go at torque on",
     )
+    parser.add_argument(
+        "--wheel-friction",
+        type=float,
+        default=WHEEL_FRICTIONLOSS,
+        metavar="FRICTIONLOSS",
+        help="bearing drag on a roller duck's passive wheels",
+    )
     args = parser.parse_args()
 
     if not args.scene.exists():
@@ -639,7 +656,7 @@ def main() -> None:
     if args.ducks < 1:
         raise SystemExit("--ducks needs at least one duck")
 
-    world = World(args.scene, args.ducks)
+    world = World(args.scene, args.ducks, wheel_frictionloss=args.wheel_friction)
     if args.record is not None:
         world.record_to(args.record, scene=str(args.scene.resolve()), ducks=args.ducks,
                         keyframe=args.keyframe)
