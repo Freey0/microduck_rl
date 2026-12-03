@@ -220,6 +220,8 @@ class World:
                 for body in self.bodies:
                     if not body.released:
                         body.restore()
+                    elif self.data.time < body.steady_until:
+                        body.steady()
             snapshot = (self.data.qpos.tolist(), float(self.data.time)) if rec else None
         # Written outside the lock: a daemon's read must not wait on a file.
         if snapshot is not None:
@@ -242,7 +244,9 @@ class World:
 class Body:
     """One duck's view of the world: its joints, its actuators, its trunk."""
 
-    def __init__(self, world: World, index: int, limp: bool = False, kp: float = 200.0):
+    def __init__(
+        self, world: World, index: int, limp: bool = False, kp: float = 200.0, steady_s: float = 0.0
+    ):
         self.world = world
         self.index = index
         self.prefix = duck_prefix(index)
@@ -277,7 +281,8 @@ class Body:
         # Built only when this duck is one of `--cameras`: a renderer costs 12 ms a frame, which is
         # forty times what stepping four ducks' physics costs.
         self.camera: Camera | None = None
-        self.trunk = int(model.jnt_qposadr[ident(mujoco.mjtObj.mjOBJ_JOINT, "trunk_base_freejoint")])
+        self.trunk_joint = ident(mujoco.mjtObj.mjOBJ_JOINT, "trunk_base_freejoint")
+        self.trunk = int(model.jnt_qposadr[self.trunk_joint])
         self.trunk_dof = int(model.jnt_dofadr[ident(mujoco.mjtObj.mjOBJ_JOINT, "trunk_base_freejoint")])
 
         self.actuator_slice = np.array(self.actuators)
@@ -292,6 +297,14 @@ class Body:
         self.torque_on = not limp
         self.kp = kp
         self.held = None
+        # **A hand on the trunk while `robotd` brings the joints up.** Torque on is followed by an
+        # open-loop ramp to the home pose with no policy balancing, and on wheels nothing holds any
+        # pose: from SIT, STAND or HOME, gains on, a roller duck is on its side inside a second. A
+        # person holds a real one through that ramp; this holds the trunk's orientation and place
+        # for `steady_s` of sim time after torque on, height left free so it settles onto its feet.
+        # A stopgap for roller mode, which has no stand-up policy: a real duck gets up by itself.
+        self.steady_s = steady_s
+        self.steady_until = 0.0
 
     # ── placement ─────────────────────────────────────────────────────────
 
@@ -308,8 +321,37 @@ class Body:
             data.qpos[self.qpos_adr[slot]] = value
             data.qvel[self.qvel_adr[slot]] = 0.0
         data.ctrl[self.actuator_slice] = data.qpos[self.qpos_adr]
+        self._lift_clear()
         self._apply_torque()
         self.remember()
+
+    def _lift_clear(self) -> None:
+        """Raise the trunk until this duck no longer goes through the floor.
+
+        A placement's trunk height is one robot's: HOME's 0.125 m puts a roller duck's wheels 13 mm
+        into the floor, and the contact solver answers that by throwing it.
+        """
+        model, data = self.world.model, self.world.data
+        mujoco.mj_forward(model, data)
+        root = model.body_rootid[model.jnt_bodyid[self.trunk_joint]]
+        deepest = 0.0
+        for contact in data.contact[: data.ncon]:
+            ours = (
+                model.body_rootid[model.geom_bodyid[contact.geom1]] == root,
+                model.body_rootid[model.geom_bodyid[contact.geom2]] == root,
+            )
+            if ours[0] != ours[1]:
+                deepest = min(deepest, contact.dist)
+        data.qpos[self.trunk + 2] -= deepest
+
+    def steady(self) -> None:
+        """Hold the trunk upright where it was placed, for the duck being brought up."""
+        trunk, _ = self.held
+        data = self.world.data
+        data.qpos[self.trunk : self.trunk + 2] = trunk[:2]
+        data.qpos[self.trunk + 3 : self.trunk + 7] = trunk[3:]
+        data.qvel[self.trunk_dof : self.trunk_dof + 2] = 0.0
+        data.qvel[self.trunk_dof + 3 : self.trunk_dof + 6] = 0.0
 
     def remember(self) -> None:
         data = self.world.data
@@ -406,6 +448,8 @@ class Body:
         with self.world.lock:
             self.torque_on = bool(on)
             if on:
+                if not self.released:
+                    self.steady_until = float(self.world.data.time) + self.steady_s
                 self.released = True
                 # Torque arriving must not fling the robot at a stale target.
                 self.world.data.ctrl[self.actuator_slice] = self.world.data.qpos[self.qpos_adr]
@@ -576,6 +620,15 @@ def main() -> None:
         help="write the world's qpos to this file once per control tick (JSON lines), so the run "
         "can be rendered afterwards without slowing the simulator down",
     )
+    parser.add_argument(
+        "--steady",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="hold each duck's trunk upright for this long after its first torque on, as a hand "
+        "does while robotd ramps the joints to home. A roller duck needs it: on wheels no pose "
+        "holds without the policy, and the ramp has none. 0, the default, lets go at torque on",
+    )
     args = parser.parse_args()
 
     if not args.scene.exists():
@@ -598,7 +651,7 @@ def main() -> None:
         wanted = {ord(c.strip()) - ord("a") for c in args.cameras.split(",") if c.strip()}
     servers = []
     for index in range(args.ducks):
-        body = Body(world, index, limp=args.limp)
+        body = Body(world, index, limp=args.limp, steady_s=args.steady)
         body.place(pose, trunk_z, offset_y=index * SPACING)
         world.bodies.append(body)
         # Kinematics before anything can be asked for. `site_xpos` and `site_xmat` are unpopulated
