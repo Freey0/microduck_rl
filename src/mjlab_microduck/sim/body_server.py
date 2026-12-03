@@ -181,6 +181,25 @@ class World:
         self.data = mujoco.MjData(self.model)
         self.lock = threading.Lock()
         self.bodies: list[Body] = []
+        self.record = None
+
+    def record_to(self, path: Path, **header) -> None:
+        """Write the whole world's `qpos` once per `step` batch, for replaying the run afterwards.
+
+        **Recorded here, rendered elsewhere.** Drawing frames in this process costs exactly the
+        real time the daemons need, so what is kept is only what a renderer needs to put every body
+        back where it was: one JSON line per control tick with the wall clock, the sim time and
+        `qpos`. The world's own `qpos`, not any daemon's view of it — the trunk's true place on the
+        floor, and a ball's, are in nothing a daemon can read.
+
+        **Line-buffered.** The simulator is stopped with SIGTERM, which no `finally` sees, so a
+        line is on disk as soon as it is written.
+        """
+        self.record = open(path, "w", buffering=1)
+        self.record.write(json.dumps({
+            "header": True, "nq": int(self.model.nq), "timestep": float(self.model.opt.timestep),
+            "wall0": time.time(), **header,
+        }) + "\n")
 
     def step(self, times: int = 1) -> None:
         """Advance the world, taking the lock once for the whole batch.
@@ -191,6 +210,7 @@ class World:
         loses. Four steps at 5 ms is 20 ms of world, which is exactly one control tick, so nothing
         sees a sensor older than the tick it belongs to.
         """
+        rec = self.record
         with self.lock:
             for _ in range(times):
                 mujoco.mj_step(self.model, self.data)
@@ -200,6 +220,23 @@ class World:
                 for body in self.bodies:
                     if not body.released:
                         body.restore()
+            snapshot = (self.data.qpos.tolist(), float(self.data.time)) if rec else None
+        # Written outside the lock: a daemon's read must not wait on a file.
+        if snapshot is not None:
+            qpos, now = snapshot
+            try:
+                # 1e-5 rad and 10 µm are far below anything a frame shows, and it halves the file.
+                rec.write(json.dumps({
+                    "w": round(time.time(), 4), "t": round(now, 4), "q": [round(v, 5) for v in qpos],
+                }) + "\n")
+            except OSError as e:
+                # A full disk ends the recording, not the world the daemons are standing in.
+                print(f"[body] recording stopped: {e}", flush=True)
+                self.record = None
+                try:
+                    rec.close()
+                except OSError:
+                    pass
 
 
 class Body:
@@ -532,6 +569,13 @@ def main() -> None:
         "which the standing policy rises from on its own. HOME is infer_policy.py's placement — "
         "home pose, trunk 0.125 m, upright — and STAND and FOLD are the scene's other poses",
     )
+    parser.add_argument(
+        "--record",
+        type=Path,
+        default=None,
+        help="write the world's qpos to this file once per control tick (JSON lines), so the run "
+        "can be rendered afterwards without slowing the simulator down",
+    )
     args = parser.parse_args()
 
     if not args.scene.exists():
@@ -543,6 +587,9 @@ def main() -> None:
         raise SystemExit("--ducks needs at least one duck")
 
     world = World(args.scene, args.ducks)
+    if args.record is not None:
+        world.record_to(args.record, scene=str(args.scene.resolve()), ducks=args.ducks,
+                        keyframe=args.keyframe)
     pose, trunk_z = pose_table(args.scene, args.keyframe)
     wanted = set()
     if args.cameras.strip() == "all":
