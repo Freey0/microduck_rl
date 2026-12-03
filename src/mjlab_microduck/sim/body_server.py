@@ -42,6 +42,7 @@ filter does on the robot, on the other side of the same wire.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import socket
@@ -89,6 +90,17 @@ HOME_POSE = (
 )
 
 SCENES = Path(__file__).resolve().parents[1] / "robot" / "microduck"
+INFER_POLICY = Path(__file__).resolve().parents[3] / "scripts" / "infer_policy.py"
+
+# **The actuator the policies were trained against, by default.** BAM's XL330 model behind the same
+# 3-6 physics-step command delay as training. The XML's own position actuators are a different
+# servo, so a policy run on them is not quite the one that was trained: velstand barely notices,
+# roller.onnx overshoots its commanded speed.
+# What BAM needs is borrowed from `scripts/infer_policy.py`, whose constants are test-locked to the
+# training cfg (`tests/test_infer_policy_bam.py`), rather than copied a second time.
+# Battery and sag at the values `infer_policy.py` runs at; training samples both per env.
+BAM_VIN = 7.4
+BAM_VIN_DROP_GAIN = 0.1
 
 # Bearing drag on the passive wheels: the last stage of `wheel_friction_curriculum`, which the roller
 # policies finish training at. The XML keeps 0 because drag breaks training from scratch; with 0 here
@@ -115,7 +127,62 @@ def duck_prefix(index: int) -> str:
     return "" if index == 0 else f"d{index}_"
 
 
-def build_world(scene: Path, count: int) -> mujoco.MjModel:
+def load_infer_policy():
+    spec = importlib.util.spec_from_file_location("infer_policy", INFER_POLICY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Bam:
+    """How every duck in the world is actuated when it is BAM: the motors and their delay."""
+
+    def __init__(self, per_joint_motors):
+        self.ip = load_infer_policy()
+        self.per_joint_motors = per_joint_motors
+
+    def joint_models(self, joint_names):
+        """`(carrier, models, motor names)` for these joints, prefix stripped."""
+        from mjlab_microduck import bam_servos
+
+        ip = self.ip
+        base = [re.sub(r"^d\d+_", "", name) for name in joint_names]
+        default = ip.load_bam_model(ip.BAM_KP_FW, BAM_VIN, ip.BAM_MAX_CURRENT)
+        try:
+            return bam_servos.resolve_joint_models(
+                base, ip.BAM_MOTOR_NAME, ip.BAM_MODEL, self.per_joint_motors, default_model=default
+            )
+        except FileNotFoundError as error:
+            raise SystemExit(
+                f"{error}\nThe installed bam predates the metal-gear servo model: run `uv sync` in "
+                "microduck_rl, or pass --plastic-gears."
+            )
+
+    def motorize(self, spec: mujoco.MjSpec) -> None:
+        """What `infer_policy.load_mujoco_with_bam` does to a scene, for every duck in this one."""
+        ip = self.ip
+        targets = [a for a in spec.actuators if "passive_" not in self._target(a)]
+        _, models, _ = self.joint_models([self._target(a) for a in targets])
+        force_limit = max(BAM_VIN * m.kt.value / m.R.value for m in models)
+        joints = {j.name: j for j in spec.joints}
+        for act in targets:
+            act.set_to_motor()
+            act.forcelimited = True
+            act.forcerange = (-force_limit, force_limit)
+            act.ctrllimited = False
+            act.gear = [1.0, 0, 0, 0, 0, 0]
+            joint = joints[self._target(act)]
+            joint.damping = np.zeros((3, 1))
+            joint.frictionloss = 0.0
+            joint.solref_friction = ip.BAM_STIFF_SOLREF_FRICTION
+            joint.solimp_friction = ip.BAM_STIFF_SOLIMP_FRICTION
+
+    @staticmethod
+    def _target(act) -> str:
+        return act.target.name if hasattr(act.target, "name") else str(act.target)
+
+
+def build_world(scene: Path, count: int, bam: Bam | None = None) -> mujoco.MjModel:
     """One model holding `count` ducks, so they share a floor and can bump into each other.
 
     The scene already contains one duck; the rest are attached to it under a name prefix, which is
@@ -123,7 +190,7 @@ def build_world(scene: Path, count: int) -> mujoco.MjModel:
     ducks in separate physics can be beside each other on a screen and never touch, and "beside each
     other" is what every social behaviour is about.
     """
-    if count == 1:
+    if count == 1 and bam is None:
         return mujoco.MjModel.from_xml_path(str(scene))
 
     spec = mujoco.MjSpec.from_file(str(scene))
@@ -133,6 +200,8 @@ def build_world(scene: Path, count: int) -> mujoco.MjModel:
         robot = mujoco.MjSpec.from_file(str(ROBOT_ONLY))
         frame = spec.worldbody.add_frame(pos=[0.0, index * SPACING, 0.0])
         spec.attach(robot, prefix=duck_prefix(index), frame=frame)
+    if bam is not None:
+        bam.motorize(spec)
     return spec.compile()
 
 
@@ -181,8 +250,10 @@ class World:
     must not wait on the solver, for the same reason a real bus read does not wait on a servo.
     """
 
-    def __init__(self, scene: Path, count: int = 1, wheel_frictionloss: float = WHEEL_FRICTIONLOSS):
-        self.model = build_world(scene, count)
+    def __init__(self, scene: Path, count: int = 1, bam: Bam | None = None,
+                 wheel_frictionloss: float = WHEEL_FRICTIONLOSS):
+        self.bam = bam
+        self.model = build_world(scene, count, bam)
         self.model.opt.timestep = TIMESTEP
         for j in range(self.model.njnt):
             name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, j) or ""
@@ -223,6 +294,8 @@ class World:
         rec = self.record
         with self.lock:
             for _ in range(times):
+                for body in self.bodies:
+                    body.actuate()
                 mujoco.mj_step(self.model, self.data)
                 # A duck nobody has enabled yet is put back where it was. Physics is shared, so
                 # it cannot simply not be stepped — and a hand steadying one robot while another
@@ -316,6 +389,25 @@ class Body:
         self.steady_s = steady_s
         self.steady_until = 0.0
 
+        # One controller per duck: each has its own gain, its own battery sag and its own delay.
+        self.bam = None
+        if world.bam is not None:
+            from bam.mujoco import MujocoController
+            from mjlab_microduck import bam_servos
+
+            ip = world.bam.ip
+            names = [mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, a) for a in self.actuators]
+            carrier, models, _ = world.bam.joint_models(names)
+            carrier.actuator.kp = kp
+            carrier.actuator.vin = BAM_VIN
+            carrier.actuator.max_current = ip.BAM_MAX_CURRENT
+            bam_servos.vectorize_parameters(carrier, models)
+            self.bam = MujocoController(
+                carrier, names, model, world.data,
+                vin_drop_gain=BAM_VIN_DROP_GAIN, vin_min=ip.BAM_VIN_MIN,
+            )
+            self.delay = ip.BamCommandDelay(ip.BAM_DELAY_MIN_LAG, ip.BAM_DELAY_MAX_LAG, seed=index)
+
     # ── placement ─────────────────────────────────────────────────────────
 
     def place(self, pose: dict[str, float] | None, trunk_z: float, offset_y: float) -> None:
@@ -330,7 +422,7 @@ class Body:
             value = HOME_POSE[wire_index] if pose is None else pose.get(name, HOME_POSE[wire_index])
             data.qpos[self.qpos_adr[slot]] = value
             data.qvel[self.qvel_adr[slot]] = 0.0
-        data.ctrl[self.actuator_slice] = data.qpos[self.qpos_adr]
+        self._hold_here()
         self._lift_clear()
         self._apply_torque()
         self.remember()
@@ -447,7 +539,32 @@ class Body:
             raise ValueError(f"expected {len(JOINT_NAMES)} targets, got {len(wire_targets)}")
         with self.world.lock:
             for slot, wire_index in enumerate(self.to_wire):
-                self.world.data.ctrl[self.actuators[slot]] = wire_targets[wire_index]
+                if self.bam is not None:
+                    self.delay.command[slot] = wire_targets[wire_index]
+                else:
+                    self.world.data.ctrl[self.actuators[slot]] = wire_targets[wire_index]
+
+    def _hold_here(self) -> None:
+        """Make the joints' present angles the target, so nothing is flung at a stale one."""
+        data = self.world.data
+        if self.bam is not None:
+            self.bam.reset(data.qpos)
+            self.delay.reset(data.qpos[self.qpos_adr])
+        else:
+            data.ctrl[self.actuator_slice] = data.qpos[self.qpos_adr]
+
+    def actuate(self) -> None:
+        """Once per physics step, under the world's lock: BAM's torque for this step.
+
+        Torque off still runs the model and then zeroes the torque, so a limp joint keeps the
+        gearbox's friction rather than swinging free.
+        """
+        if self.bam is None:
+            return
+        self.delay.apply(self.bam)
+        self.bam.update()
+        if not (self.torque_on and self.released):
+            self.world.data.ctrl[self.bam.act_indexes] = 0.0
 
     def set_gain(self, kp: int) -> None:
         with self.world.lock:
@@ -461,8 +578,7 @@ class Body:
                 if not self.released:
                     self.steady_until = float(self.world.data.time) + self.steady_s
                 self.released = True
-                # Torque arriving must not fling the robot at a stale target.
-                self.world.data.ctrl[self.actuator_slice] = self.world.data.qpos[self.qpos_adr]
+                self._hold_here()
             self._apply_torque()
 
     def _apply_torque(self) -> None:
@@ -473,6 +589,10 @@ class Body:
         The daemon's kp is a Dynamixel register value whose 200 is what BAM fitted the model's own
         gain to, so it is a ratio against 200 rather than a number in the same units.
         """
+        if self.bam is not None:
+            # A register value, which is exactly what BAM's firmware gain is.
+            self.bam.model.actuator.kp = self.kp
+            return
         scale = (self.kp / 200.0) if self.torque_on else 0.0
         model = self.world.model
         model.actuator_gainprm[self.actuator_slice, 0] = self._gain * scale
@@ -640,6 +760,17 @@ def main() -> None:
         "holds without the policy, and the ramp has none. 0, the default, lets go at torque on",
     )
     parser.add_argument(
+        "--no-bam",
+        action="store_true",
+        help="the XML's position actuators instead of BAM's XL330 model; not what any policy was "
+        "trained against",
+    )
+    parser.add_argument(
+        "--plastic-gears",
+        action="store_true",
+        help="plastic-gear XL330 on every joint, as infer_policy.py's flag of the same name",
+    )
+    parser.add_argument(
         "--wheel-friction",
         type=float,
         default=WHEEL_FRICTIONLOSS,
@@ -656,7 +787,12 @@ def main() -> None:
     if args.ducks < 1:
         raise SystemExit("--ducks needs at least one duck")
 
-    world = World(args.scene, args.ducks, wheel_frictionloss=args.wheel_friction)
+    bam = None
+    if not args.no_bam:
+        bam = Bam(())
+        if not args.plastic_gears:
+            bam.per_joint_motors = bam.ip.BAM_PER_JOINT_MOTORS
+    world = World(args.scene, args.ducks, bam=bam, wheel_frictionloss=args.wheel_friction)
     if args.record is not None:
         world.record_to(args.record, scene=str(args.scene.resolve()), ducks=args.ducks,
                         keyframe=args.keyframe)
@@ -689,7 +825,10 @@ def main() -> None:
             threading.Thread(target=frames.serve_forever, daemon=True).start()
             servers.append(frames)
 
-    print(f"== {args.scene.name}: {args.ducks} duck(s), starting at {args.keyframe}", flush=True)
+    actuator = "XML position actuators" if bam is None else (
+        "BAM XL330" + (", plastic gears" if args.plastic_gears else ", metal gears per infer_policy"))
+    print(f"== {args.scene.name}: {args.ducks} duck(s), starting at {args.keyframe} · {actuator}",
+          flush=True)
     for index in range(args.ducks):
         eye = f" · camera on {args.host}:{args.frame_port + index}" if index in wanted else ""
         print(f"==   duck {index}: robotd --sim {args.host}:{args.port + index}{eye}", flush=True)
